@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Type, TypeVar
@@ -41,7 +42,9 @@ GROQ_MODELS = list(dict.fromkeys([
     "openai/gpt-oss-120b",
     "llama-3.3-70b-versatile",
     "openai/gpt-oss-20b",
-]))
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.1-8b-instant",
+]))  # 被限速時依序換下一個（每個模型的免費額度分開計算）
 GEMINI_MODELS = list(dict.fromkeys([
     os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
     "gemini-3.5-flash",
@@ -85,72 +88,109 @@ def generate_json(system: str, prompt: str, schema: Type[T], temperature: float 
 # ---------------------------------------------------------------- Groq
 
 
+_format_ok: dict[str, str] = {}      # 每個模型確定可用的輸出格式（json_schema 或 json_object）
+_cooldown_until: dict[str, float] = {}  # 模型被限速時，什麼時間之後才能再用
+
+
+def _wait_seconds(r) -> float:
+    """從 Groq 的 429 回應讀出要等幾秒（retry-after 標頭或錯誤訊息中的 "try again in 12.3s"）。"""
+    ra = r.headers.get("retry-after")
+    if ra:
+        try:
+            return float(ra)
+        except ValueError:
+            pass
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", r.text)
+    if m:
+        return int(m.group(1) or 0) * 60 + float(m.group(2))
+    return 10.0
+
+
 def _groq_json(system: str, prompt: str, schema: Type[T], temperature: float) -> tuple[T, dict]:
-    """Groq 是 OpenAI 相容 API。先用 json_schema 結構化輸出，不支援時退回 json_object 模式。"""
+    """Groq 是 OpenAI 相容 API。
+
+    省 token 與限速處理：
+    - gpt-oss 是推理模型，設定 reasoning_effort=low，避免思考過程吃掉大量 token。
+    - 模型被限速（429）時先換下一個模型（每個模型的額度分開計算），
+      全部都被限速時才等待 Groq 指定的秒數再試。
+    - 先用 json_schema 結構化輸出，不支援的模型改用 json_object 模式，最後一律用 Pydantic 驗證。
+    """
     global _working_model
     import httpx
 
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"}
     json_schema = schema.model_json_schema()
-    sys_msg = (system + "\n\n請只輸出一個符合以下 JSON Schema 的 JSON 物件，不要有其他文字：\n"
-               + json.dumps(json_schema, ensure_ascii=False))
-    models = [_working_model] if _working_model else GROQ_MODELS
+    compact_schema = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
+    order = ([_working_model] if _working_model else []) + [m for m in GROQ_MODELS if m != _working_model]
     last_err: Exception | None = None
 
-    for model in models:
-        formats = [
-            {"type": "json_schema", "json_schema": {"name": schema.__name__, "schema": json_schema}},
-            {"type": "json_object"},
-        ]
-        skip_model = False
-        for fmt in formats:
-            if skip_model:
-                break
-            for attempt in range(2):
+    for round_no in range(4):
+        tried_any = False
+        for model in order:
+            if _cooldown_until.get(model, 0) > time.time():
+                continue
+            fmt_names = [_format_ok[model]] if model in _format_ok else ["json_schema", "json_object"]
+            for fmt_name in fmt_names:
+                tried_any = True
                 t0 = time.time()
+                if fmt_name == "json_schema":
+                    fmt = {"type": "json_schema", "json_schema": {"name": schema.__name__, "schema": json_schema}}
+                    sys_msg = system + "\n\n只輸出 JSON。"
+                else:
+                    fmt = {"type": "json_object"}
+                    sys_msg = system + "\n\n請只輸出一個符合以下 JSON Schema 的 JSON 物件，不要有其他文字：\n" + compact_schema
                 body = {
                     "model": model,
                     "temperature": temperature,
+                    "max_completion_tokens": 4096,
                     "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
                     "response_format": fmt,
                 }
+                if "gpt-oss" in model:
+                    body["reasoning_effort"] = "low"
                 try:
                     r = httpx.post(url, headers=headers, json=body, timeout=90)
                 except httpx.HTTPError as e:
                     last_err = e
-                    time.sleep(1)
                     continue
                 if r.status_code in (401, 403):
                     raise LLMError(f"Groq API 金鑰無效或沒有權限（{r.status_code}）")
                 if r.status_code == 429:
-                    last_err = LLMError("Groq 呼叫次數或 token 超過免費額度，請稍等再試")
-                    time.sleep(6)
-                    continue
-                if r.status_code == 404 or "model_not_found" in r.text or "decommissioned" in r.text:
-                    last_err = LLMError(f"模型 {model} 不可用")
-                    skip_model = True
+                    wait = _wait_seconds(r)
+                    _cooldown_until[model] = time.time() + wait
+                    last_err = LLMError(f"Groq 免費額度暫時用完（{model} 需等 {wait:.0f} 秒）")
                     break  # 換下一個模型
-                if r.status_code == 400 and "response format" in r.text.lower():
-                    last_err = LLMError(f"{model} 不支援 {fmt['type']}")
-                    break  # 換下一種輸出格式
+                if r.status_code == 404 or "model_not_found" in r.text or "decommissioned" in r.text:
+                    _cooldown_until[model] = time.time() + 3600
+                    last_err = LLMError(f"模型 {model} 不可用")
+                    break
+                if r.status_code == 400 and ("response format" in r.text.lower() or "json_schema" in r.text):
+                    last_err = LLMError(f"{model} 不支援 {fmt_name}")
+                    continue  # 換下一種輸出格式
                 if r.status_code >= 400:
                     last_err = LLMError(f"Groq 錯誤 {r.status_code}：{r.text[:300]}")
-                    time.sleep(1)
                     continue
                 data = r.json()
-                text = data["choices"][0]["message"]["content"] or ""
+                text = data["choices"][0]["message"].get("content") or ""
                 try:
                     parsed = schema.model_validate(json.loads(_strip_fence(text)))
                 except (json.JSONDecodeError, ValidationError) as e:
-                    last_err = e  # JSON 格式不符 → 重試
+                    last_err = e  # JSON 格式不符 → 試下一種格式或模型
                     continue
                 _working_model = model
+                _format_ok[model] = fmt_name
                 return parsed, {
-                    "model": f"groq/{model}" if not model.startswith("groq") else model,
+                    "model": f"groq/{model}",
                     "ms": int((time.time() - t0) * 1000),
                     "tokens": (data.get("usage") or {}).get("total_tokens"),
                 }
+        # 所有模型都被限速：等最快恢復的那一個（最多 30 秒）
+        waits = [t - time.time() for t in _cooldown_until.values() if t > time.time()]
+        if not tried_any and waits:
+            time.sleep(min(30, max(1, min(waits))) + 0.5)
+        elif tried_any and waits and len(waits) >= len(order):
+            time.sleep(min(30, max(1, min(waits))) + 0.5)
     raise LLMError(f"Groq 呼叫失敗：{last_err}")
 
 
