@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+@theme {
+  /* 網站主色：想換顏色，把下面所有的 teal 換成 indigo、rose、sky、emerald 等 Tailwind 色名即可 */
+  --color-brand-50: var(--color-teal-50);
+  --color-brand-100: var(--color-teal-100);
+  --color-brand-200: var(--color-teal-200);
+  --color-brand-300: var(--color-teal-300);
+  --color-brand-400: var(--color-teal-400);
+  --color-brand-500: var(--color-teal-500);
+  --color-brand-600: var(--color-teal-600);
+  --color-brand-700: var(--color-teal-700);
+  --color-brand-800: var(--color-teal-800);
+  --color-brand-900: var(--color-teal-900);
+  --color-ink: #1f2933;
+  --font-sans: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+.input {
+  width: 100%;
+  border-radius: 1rem;
+  background: #f8fafc;
+  padding: 0.6rem 0.9rem;
+  outline: none;
+  border: 2px solid transparent;
+  transition: border-color 0.2s;
+}
+.input:focus {
+  border-color: var(--color-brand-600);
+  background: white;
+}
+
+@keyframes pop {
+  0% { transform: scale(0.95); background: var(--color-brand-50); }
+  60% { transform: scale(1.02); }
+  100% { transform: scale(1); }
+}
+
+.leaflet-container {
+  font-family: var(--font-sans);
+}
+
+@media print {
+  @page { size: A4; margin: 14mm; }
+  .booklet { color: black; }
+}
